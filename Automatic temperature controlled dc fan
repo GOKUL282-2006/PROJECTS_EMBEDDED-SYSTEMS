@@ -1,0 +1,568 @@
+/* ============================================================
+   PROJECT : AUTOMATIC TEMPERATURE CONTROLLED DC FAN
+   BOARD   : STM32 NUCLEO-F103RB
+   SENSOR  : DHT11
+   DRIVER  : L293D
+   MOTOR   : 5V DC MOTOR
+
+   PA1  -> DHT11 DATA
+   PA2  -> USART2 TX
+   PA3  -> USART2 RX
+   PA8  -> TIM1 CH1 PWM -> L293D EN1
+   PB0  -> L293D IN1
+   L293D IN2 -> GND
+
+   CLOCK   : HSI 8 MHz
+   PWM     : 1 kHz
+   UART    : 115200 baud
+   ============================================================ */
+
+#include "main.h"
+#include <stdio.h>
+#include <string.h>
+
+/* Peripheral handles */
+TIM_HandleTypeDef htim1;
+UART_HandleTypeDef huart2;
+
+/* Pin definitions */
+#define DHT_PORT       GPIOA
+#define DHT_PIN        GPIO_PIN_1
+
+#define MOTOR_PORT     GPIOB
+#define MOTOR_PIN      GPIO_PIN_0
+
+#define PWM_PORT       GPIOA
+#define PWM_PIN        GPIO_PIN_8
+
+/* Sensor and fan variables */
+uint8_t temperature = 0;
+uint8_t humidity = 0;
+
+uint16_t fan_duty = 0;
+uint8_t fan_status = 0;
+
+char uart_buffer[120];
+
+/* Function declarations */
+void SystemClock_Config(void);
+void MX_GPIO_Init(void);
+void MX_TIM1_Init(void);
+void MX_USART2_UART_Init(void);
+
+void DWT_Init(void);
+void delay_us(uint32_t us);
+
+void DHT_SetOutput(void);
+void DHT_SetInput(void);
+uint8_t DHT_Wait(GPIO_PinState state, uint32_t timeout_us);
+uint8_t DHT_ReadByte(uint8_t *value);
+uint8_t DHT_Read(void);
+
+void Fan_Control(void);
+void UART_Display(void);
+void Error_Handler(void);
+
+
+/* ============================================================
+   DWT MICROSECOND DELAY
+   ============================================================ */
+
+void DWT_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+
+    DWT->CYCCNT = 0;
+
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+
+void delay_us(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t cycles = us * 8U;
+
+    while ((uint32_t)(DWT->CYCCNT - start) < cycles)
+    {
+    }
+}
+
+
+/* ============================================================
+   DHT11 GPIO CONFIGURATION
+   ============================================================ */
+
+void DHT_SetOutput(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    GPIO_InitStruct.Pin = DHT_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+
+    HAL_GPIO_Init(DHT_PORT, &GPIO_InitStruct);
+}
+
+
+void DHT_SetInput(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    GPIO_InitStruct.Pin = DHT_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+
+    HAL_GPIO_Init(DHT_PORT, &GPIO_InitStruct);
+}
+
+
+/* ============================================================
+   WAIT FOR DHT11 SIGNAL
+   ============================================================ */
+
+uint8_t DHT_Wait(GPIO_PinState state, uint32_t timeout_us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t timeout_cycles = timeout_us * 8U;
+
+    while (HAL_GPIO_ReadPin(DHT_PORT, DHT_PIN) != state)
+    {
+        if ((uint32_t)(DWT->CYCCNT - start) > timeout_cycles)
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/* ============================================================
+   READ ONE BYTE FROM DHT11
+   ============================================================ */
+
+uint8_t DHT_ReadByte(uint8_t *value)
+{
+    uint8_t i;
+    uint32_t start;
+    uint32_t duration;
+
+    *value = 0;
+
+    for (i = 0; i < 8; i++)
+    {
+        /* Wait for HIGH pulse */
+        if (!DHT_Wait(GPIO_PIN_SET, 100))
+        {
+            return 0;
+        }
+
+        start = DWT->CYCCNT;
+
+        /* Wait for LOW pulse */
+        if (!DHT_Wait(GPIO_PIN_RESET, 100))
+        {
+            return 0;
+        }
+
+        duration = (uint32_t)(DWT->CYCCNT - start);
+
+        duration = duration / 8U;
+
+        *value <<= 1;
+
+        if (duration > 40U)
+        {
+            *value |= 1U;
+        }
+    }
+
+    return 1;
+}
+
+
+/* ============================================================
+   READ DHT11 TEMPERATURE AND HUMIDITY
+   ============================================================ */
+
+uint8_t DHT_Read(void)
+{
+    uint8_t data[5] = {0};
+    uint8_t i;
+
+    /* Send start signal */
+    DHT_SetOutput();
+
+    HAL_GPIO_WritePin(DHT_PORT, DHT_PIN, GPIO_PIN_RESET);
+
+    HAL_Delay(20);
+
+    /* Release data line */
+    HAL_GPIO_WritePin(DHT_PORT, DHT_PIN, GPIO_PIN_SET);
+
+    delay_us(30);
+
+    /* Change to input */
+    DHT_SetInput();
+
+    /* DHT11 response */
+    if (!DHT_Wait(GPIO_PIN_RESET, 100))
+        return 0;
+
+    if (!DHT_Wait(GPIO_PIN_SET, 100))
+        return 0;
+
+    if (!DHT_Wait(GPIO_PIN_RESET, 100))
+        return 0;
+
+    /* Read 5 bytes */
+    for (i = 0; i < 5; i++)
+    {
+        if (!DHT_ReadByte(&data[i]))
+        {
+            return 0;
+        }
+    }
+
+    /* Checksum verification */
+    if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) != data[4])
+    {
+        return 0;
+    }
+
+    humidity = data[0];
+    temperature = data[2];
+
+    return 1;
+}
+
+
+/* ============================================================
+   AUTOMATIC FAN CONTROL
+   ============================================================ */
+
+void Fan_Control(void)
+{
+    if (temperature >= 35)
+    {
+        fan_duty = 1000;
+        fan_status = 1;
+    }
+    else if (temperature >= 30)
+    {
+        fan_duty = 700;
+        fan_status = 1;
+    }
+    else
+    {
+        fan_duty = 0;
+        fan_status = 0;
+    }
+
+    /* Motor direction */
+    HAL_GPIO_WritePin(
+        MOTOR_PORT,
+        MOTOR_PIN,
+        fan_status ? GPIO_PIN_SET : GPIO_PIN_RESET
+    );
+
+    /* Apply PWM */
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, fan_duty);
+}
+
+
+/* ============================================================
+   UART DISPLAY
+   ============================================================ */
+
+void UART_Display(void)
+{
+    int pwm_percentage = (fan_duty * 100) / 1000;
+
+    snprintf(
+        uart_buffer,
+        sizeof(uart_buffer),
+        "Temperature: %d C | Humidity: %d %% | Fan: %s | PWM: %d %%\r\n",
+        temperature,
+        humidity,
+        fan_status ? "ON" : "OFF",
+        pwm_percentage
+    );
+
+    HAL_UART_Transmit(
+        &huart2,
+        (uint8_t *)uart_buffer,
+        strlen(uart_buffer),
+        HAL_MAX_DELAY
+    );
+}
+
+
+/* ============================================================
+   MAIN FUNCTION
+   ============================================================ */
+
+int main(void)
+{
+    HAL_Init();
+
+    SystemClock_Config();
+
+    MX_GPIO_Init();
+
+    MX_USART2_UART_Init();
+
+    MX_TIM1_Init();
+
+    DWT_Init();
+
+    /* Start PWM */
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    /* Initial fan OFF */
+    HAL_GPIO_WritePin(MOTOR_PORT, MOTOR_PIN, GPIO_PIN_RESET);
+
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0);
+
+    HAL_Delay(1000);
+
+    while (1)
+    {
+        if (DHT_Read())
+        {
+            Fan_Control();
+
+            UART_Display();
+        }
+        else
+        {
+            /* Sensor error: fan OFF */
+            fan_duty = 0;
+            fan_status = 0;
+
+            HAL_GPIO_WritePin(MOTOR_PORT, MOTOR_PIN, GPIO_PIN_RESET);
+
+            __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0);
+
+            char error_msg[] = "DHT11 SENSOR ERROR\r\n";
+
+            HAL_UART_Transmit(
+                &huart2,
+                (uint8_t *)error_msg,
+                strlen(error_msg),
+                HAL_MAX_DELAY
+            );
+        }
+
+        HAL_Delay(2000);
+    }
+}
+
+
+/* ============================================================
+   SYSTEM CLOCK CONFIGURATION - HSI 8 MHz
+   ============================================================ */
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+
+    RCC_OscInitStruct.HSICalibrationValue =
+        RCC_HSICALIBRATION_DEFAULT;
+
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType =
+        RCC_CLOCKTYPE_HCLK |
+        RCC_CLOCKTYPE_SYSCLK |
+        RCC_CLOCKTYPE_PCLK1 |
+        RCC_CLOCKTYPE_PCLK2;
+
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+
+/* ============================================================
+   GPIO CONFIGURATION
+   ============================================================ */
+
+void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    /* Initial output states */
+    HAL_GPIO_WritePin(GPIOB, MOTOR_PIN, GPIO_PIN_RESET);
+
+    HAL_GPIO_WritePin(GPIOA, PWM_PIN, GPIO_PIN_RESET);
+
+    /* PA1 - DHT11 DATA */
+    GPIO_InitStruct.Pin = DHT_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+
+    HAL_GPIO_Init(DHT_PORT, &GPIO_InitStruct);
+
+    /* PB0 - L293D IN1 */
+    GPIO_InitStruct.Pin = MOTOR_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+
+    HAL_GPIO_Init(MOTOR_PORT, &GPIO_InitStruct);
+
+    /* PA8 - TIM1 CH1 PWM */
+    GPIO_InitStruct.Pin = PWM_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+
+    HAL_GPIO_Init(PWM_PORT, &GPIO_InitStruct);
+}
+
+
+/* ============================================================
+   TIM1 PWM CONFIGURATION
+   PWM = 1 kHz
+   Prescaler = 7
+   Period = 999
+   ============================================================ */
+
+void MX_TIM1_Init(void)
+{
+    TIM_OC_InitTypeDef sConfigOC = {0};
+
+    __HAL_RCC_TIM1_CLK_ENABLE();
+
+    htim1.Instance = TIM1;
+
+    htim1.Init.Prescaler = 7;
+
+    htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+
+    htim1.Init.Period = 999;
+
+    htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+
+    htim1.Init.RepetitionCounter = 0;
+
+    htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+
+    if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    sConfigOC.OCMode = TIM_OCMODE_PWM1;
+
+    sConfigOC.Pulse = 0;
+
+    sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+
+    sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+
+    if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+
+/* ============================================================
+   USART2 CONFIGURATION
+   115200 BAUD, 8 DATA BITS, NO PARITY, 1 STOP BIT
+   ============================================================ */
+
+void MX_USART2_UART_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_USART2_CLK_ENABLE();
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    /* PA2 - USART2 TX */
+    GPIO_InitStruct.Pin = GPIO_PIN_2;
+
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* PA3 - USART2 RX */
+    GPIO_InitStruct.Pin = GPIO_PIN_3;
+
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    huart2.Instance = USART2;
+
+    huart2.Init.BaudRate = 115200;
+
+    huart2.Init.WordLength = UART_WORDLENGTH_8B;
+
+    huart2.Init.StopBits = UART_STOPBITS_1;
+
+    huart2.Init.Parity = UART_PARITY_NONE;
+
+    huart2.Init.Mode = UART_MODE_TX_RX;
+
+    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+
+    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+
+    if (HAL_UART_Init(&huart2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+
+/* ============================================================
+   ERROR HANDLER
+   ============================================================ */
+
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1)
+    {
+    }
+}
+
