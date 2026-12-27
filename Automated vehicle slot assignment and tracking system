@@ -1,0 +1,219 @@
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_SLOTS 4
+
+struct ParkingSlot
+{
+    int slotNumber;
+    char vehicleNumber[20];
+    int isOccupied;
+};
+
+void initializeSlots(struct ParkingSlot slots[]);
+void displaySlots(struct ParkingSlot slots[]);
+void vehicleEntry(struct ParkingSlot slots[]);
+void vehicleExit(struct ParkingSlot slots[]);
+void searchVehicle(struct ParkingSlot slots[]);
+void parkingSummary(struct ParkingSlot slots[]);
+
+int main()
+{
+    struct ParkingSlot slots[MAX_SLOTS];
+    int choice;
+
+    initializeSlots(slots);
+
+    do
+    {
+        printf("\n===== SMART PARKING SYSTEM =====\n");
+        printf("1. View Parking Slots\n");
+        printf("2. Vehicle Entry\n");
+        printf("3. Vehicle Exit\n");
+        printf("4. Search Vehicle\n");
+        printf("5. Parking Summary\n");
+        printf("6. Exit\n");
+
+        printf("\nEnter your choice: ");
+        scanf("%d", &choice);
+
+        switch(choice)
+        {
+            case 1:
+                displaySlots(slots);
+                break;
+
+            case 2:
+                vehicleEntry(slots);
+                break;
+
+            case 3:
+                vehicleExit(slots);
+                break;
+
+            case 4:
+                searchVehicle(slots);
+                break;
+
+            case 5:
+                parkingSummary(slots);
+                break;
+
+            case 6:
+                printf("\nThank you!\n");
+                break;
+
+            default:
+                printf("\nInvalid choice!\n");
+        }
+
+    } while(choice != 6);
+
+    return 0;
+}
+
+void initializeSlots(struct ParkingSlot slots[])
+{
+    int i;
+
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        slots[i].slotNumber = i + 1;
+        slots[i].vehicleNumber[0] = '\0';
+        slots[i].isOccupied = 0;
+    }
+}
+
+void displaySlots(struct ParkingSlot slots[])
+{
+    int i;
+
+    printf("\n===== PARKING STATUS =====\n");
+
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        printf("Slot %d : ", slots[i].slotNumber);
+
+        if(slots[i].isOccupied == 1)
+        {
+            printf("OCCUPIED (%s)\n",
+                   slots[i].vehicleNumber);
+        }
+        else
+        {
+            printf("AVAILABLE\n");
+        }
+    }
+}
+
+void vehicleEntry(struct ParkingSlot slots[])
+{
+    int i;
+    char vehicle[20];
+
+    printf("\nEnter Vehicle Number: ");
+    scanf("%19s", vehicle);
+
+    
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        if(slots[i].isOccupied == 1 &&
+           strcmp(slots[i].vehicleNumber, vehicle) == 0)
+        {
+            printf("\nVehicle already parked!\n");
+            return;
+        }
+    }
+
+    
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        if(slots[i].isOccupied == 0)
+        {
+            slots[i].isOccupied = 1;
+            strcpy(slots[i].vehicleNumber, vehicle);
+
+            printf("\nVehicle allocated successfully!\n");
+            printf("Vehicle Number: %s\n", vehicle);
+            printf("Allocated Slot: %d\n",
+                   slots[i].slotNumber);
+
+            return;
+        }
+    }
+
+    printf("\nParking FULL! No slots available.\n");
+}
+
+void vehicleExit(struct ParkingSlot slots[])
+{
+    int i;
+    char vehicle[20];
+
+    printf("\nEnter Vehicle Number: ");
+    scanf("%19s", vehicle);
+
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        if(slots[i].isOccupied == 1 &&
+           strcmp(slots[i].vehicleNumber, vehicle) == 0)
+        {
+            slots[i].isOccupied = 0;
+            slots[i].vehicleNumber[0] = '\0';
+
+            printf("\nVehicle exited successfully!\n");
+            printf("Released Slot: %d\n",
+                   slots[i].slotNumber);
+
+            return;
+        }
+    }
+
+    printf("\nVehicle not found!\n");
+}
+
+void searchVehicle(struct ParkingSlot slots[])
+{
+    int i;
+    char vehicle[20];
+
+    printf("\nEnter Vehicle Number: ");
+    scanf("%19s", vehicle);
+
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        if(slots[i].isOccupied == 1 &&
+           strcmp(slots[i].vehicleNumber, vehicle) == 0)
+        {
+            printf("\nVehicle Found!\n");
+            printf("Vehicle Number: %s\n", vehicle);
+            printf("Slot Number: %d\n",
+                   slots[i].slotNumber);
+
+            return;
+        }
+    }
+
+    printf("\nVehicle not found!\n");
+}
+
+void parkingSummary(struct ParkingSlot slots[])
+{
+    int i, occupied = 0;
+    int available;
+
+    for(i = 0; i < MAX_SLOTS; i++)
+    {
+        if(slots[i].isOccupied == 1)
+        {
+            occupied++;
+        }
+    }
+
+    available = MAX_SLOTS - occupied;
+
+    printf("\n===== PARKING SUMMARY =====\n");
+    printf("Total Slots     : %d\n", MAX_SLOTS);
+    printf("Occupied Slots  : %d\n", occupied);
+    printf("Available Slots : %d\n", available);
+}
